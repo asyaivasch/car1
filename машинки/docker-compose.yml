@@ -1,0 +1,68 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: maintenance
+      POSTGRES_USER: maintenance_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-demo-db-password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U maintenance_user -d maintenance"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  vault:
+    image: hashicorp/vault:1.18
+    command: vault server -dev -dev-root-token-id=dev-root-token -dev-listen-address=0.0.0.0:8200
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+    ports:
+      - "8200:8200"
+
+
+vault-seed:
+  image: hashicorp/vault:1.18
+  depends_on:
+    - vault
+  entrypoint: ["/bin/sh", "-ec"]
+  environment:
+    VAULT_ADDR: http://vault:8200
+    VAULT_TOKEN: dev-root-token
+    DB_PASSWORD: ${DB_PASSWORD:-demo-db-password}
+  command: |
+    until vault status >/dev/null 2>&1; do sleep 2; done
+    vault secrets enable -path=secret kv-v2 2>/dev/null || true
+    vault kv put secret/maintenance/database \
+      host=postgres port=5432 dbname=maintenance \
+      username=maintenance_user password="$${DB_PASSWORD}"
+    echo "Database credentials written to Vault"
+  flyway:
+    image: flyway/flyway:10
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: -url=jdbc:postgresql://postgres:5432/maintenance -user=maintenance_user -password=${DB_PASSWORD:-demo-db-password} -locations=filesystem:/flyway/sql migrate
+    volumes:
+      - ./flyway/sql:/flyway/sql:ro
+
+  app:
+    build: ./app
+    depends_on:
+      vault-seed:
+        condition: service_completed_successfully
+      flyway:
+        condition: service_completed_successfully
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: dev-root-token
+    ports:
+      - "8000:8000"
+
+volumes:
+  postgres_data:
